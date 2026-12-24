@@ -231,6 +231,12 @@ inline bool registerUninstallEntry(const std::string& root,
     regSetString(k, "Publisher", "MicroProse");
     regSetString(k, "DisplayVersion", "3.0");
     regSetString(k, "InstallLocation", root);
+    // Remember where the mod itself lives, so the uninstaller can offer
+    // to remove it too. Registration only ever runs from the launcher in
+    // the mod folder, so this program's folder is the mod folder.
+    std::string modDir = dirName(exePath());
+    if (!modDir.empty() && !iequals(modDir, root))
+        regSetString(k, "ModFolder", modDir);
     regSetString(k, "UninstallString", uninstallStringFor(root));
     regSetString(k, "DisplayIcon", joinPath(programDir, "magic.exe") + ",0");
     regSetDword(k, "NoModify", 1);
@@ -256,6 +262,7 @@ inline void removeUninstallEntry() {
 // CreateProcess still failed). Spawning no new executable avoids that.
 inline int runUninstallGame() {
     std::string root;
+    std::string modDir;
     HKEY k = 0;
     if (RegOpenKeyExA(HKEY_CURRENT_USER, kUninstallKeyPath, 0, KEY_READ,
                       &k) == ERROR_SUCCESS) {
@@ -265,6 +272,11 @@ inline int runUninstallGame() {
                              (BYTE*)buf.data(), &cb) == ERROR_SUCCESS &&
             type == REG_SZ)
             root = buf.data();
+        cb = (DWORD)buf.size() - 1;
+        if (RegQueryValueExA(k, "ModFolder", 0, &type, (BYTE*)buf.data(),
+                             &cb) == ERROR_SUCCESS &&
+            type == REG_SZ)
+            modDir = buf.data();
         RegCloseKey(k);
     }
     if (root.empty()) root = exeDir();
@@ -289,28 +301,57 @@ inline int runUninstallGame() {
         return 1;
     }
     say("This removes the game installed at " + root + ", including any\n"
-        "saved games stored inside that folder. The restoration package\n"
-        "itself (wherever you unzipped it) is not touched.\n");
+        "saved games stored inside that folder.\n");
     if (!askYesNo("Remove the game at " + root + "?", false)) {
         say("Nothing was removed.\n");
         return 0;
     }
+    // Offer to take the mod folder too, when registration recorded one,
+    // it is genuinely the mod (the launcher is in it), and it is not
+    // inside the game tree that is about to be deleted anyway.
+    bool removeMod = false;
+    if (!modDir.empty()) {
+        modDir = stripTrailingSep(modDir);
+        bool insideGame = iequals(modDir, root) ||
+                          (modDir.size() > root.size() &&
+                           iequals(modDir.substr(0, root.size()), root) &&
+                           modDir[root.size()] == '\\');
+        if (!insideGame &&
+            fileExists(joinPath(modDir, "MagicRestoration.exe"))) {
+            say("\nThe mod itself is at " + modDir + ".\n");
+            removeMod = askYesNo(
+                "Also remove the mod folder? You can download the mod "
+                "again at any time.",
+                false);
+        }
+    }
     removeUninstallEntry();
-    // The folder path travels in an environment variable, so the command
-    // line needs no quoting of it at all.
+    // The folder paths travel in environment variables, so the command
+    // line needs no quoting of them at all.
     SetEnvironmentVariableA("MTG_UNINSTALL_ROOT", root.c_str());
+    if (removeMod)
+        SetEnvironmentVariableA("MTG_UNINSTALL_MOD", modDir.c_str());
     char sysDir[MAX_PATH];
     UINT sn = GetSystemDirectoryA(sysDir, MAX_PATH);
     std::string cmdExe = (sn > 0 && sn < MAX_PATH)
                              ? std::string(sysDir) + "\\cmd.exe"
                              : "cmd.exe";
+    std::string doneMsg = removeMod
+                              ? "The game and the mod folder have been "
+                                "removed."
+                              : "The game has been uninstalled.";
     std::string script =
         "\"" + cmdExe + "\" /c title Uninstalling Magic: The Gathering "
         "(1997) & ping -n 4 127.0.0.1 >nul & rmdir /s /q "
-        "\"%MTG_UNINSTALL_ROOT%\" & if exist \"%MTG_UNINSTALL_ROOT%\" "
+        "\"%MTG_UNINSTALL_ROOT%\" & if defined MTG_UNINSTALL_MOD "
+        "rmdir /s /q \"%MTG_UNINSTALL_MOD%\" & if exist "
+        "\"%MTG_UNINSTALL_ROOT%\" "
         "(echo Some files could not be removed. Close the game if it is "
-        "running, then delete the folder by hand.) else (echo The game "
-        "has been uninstalled.) & pause";
+        "running, then delete the folder by hand.) else (echo " +
+        doneMsg +
+        ") & if defined MTG_UNINSTALL_MOD if exist \"%MTG_UNINSTALL_MOD%\" "
+        "echo Some mod files could not be removed; delete the mod folder "
+        "by hand. & pause";
     std::vector<char> cmdBuf(script.begin(), script.end());
     cmdBuf.push_back(0);
     STARTUPINFOA si;
@@ -322,6 +363,7 @@ inline int runUninstallGame() {
                                   CREATE_NEW_CONSOLE, 0, 0, &si, &pi);
     DWORD err = started ? 0 : GetLastError();
     SetEnvironmentVariableA("MTG_UNINSTALL_ROOT", 0);
+    SetEnvironmentVariableA("MTG_UNINSTALL_MOD", 0);
     if (!started) {
         say("The removal window could not be started. Delete " + root +
             " by hand instead; the Settings entry is already removed.\n");
@@ -332,7 +374,8 @@ inline int runUninstallGame() {
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     say("Removing the game in the window that just opened...\n");
-    logInfo("uninstall: removal window started for %s", root.c_str());
+    logInfo("uninstall: removal window started for %s (mod folder %s)",
+            root.c_str(), removeMod ? modDir.c_str() : "kept");
     return 0;
 }
 
