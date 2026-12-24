@@ -246,10 +246,14 @@ inline void removeUninstallEntry() {
 }
 
 // The Settings > Apps uninstall: confirm, drop the entry, then hand the
-// folder deletion to a temporary copy of this program (this exe lives
-// inside the folder being deleted, and a running program cannot delete
-// itself). The temporary copy finishes the job and schedules its own
-// deletion at the next restart.
+// folder deletion to a built-in Windows command (cmd.exe) that waits for
+// this process to exit and removes the tree. This exe lives inside the
+// folder being deleted and a running program cannot delete itself; an
+// earlier design handed the job to a temporary copy of this program in
+// %TEMP%, and Windows refused to start it - a just-copied unsigned exe in
+// the temp folder is exactly what prevalence-based antivirus rules block
+// (seen on real hardware, 2026-12-23: the copy was intact on disk and
+// CreateProcess still failed). Spawning no new executable avoids that.
 inline int runUninstallGame() {
     std::string root;
     HKEY k = 0;
@@ -292,67 +296,44 @@ inline int runUninstallGame() {
         return 0;
     }
     removeUninstallEntry();
-    char tmpDir[MAX_PATH];
-    DWORD tn = GetTempPathA(MAX_PATH, tmpDir);
-    if (tn == 0 || tn >= MAX_PATH) {
-        say("Windows did not provide a temporary folder, so the uninstall\n"
-            "cannot finish from inside the game folder. Delete " + root +
-            " by hand instead; the Settings entry is already removed.\n");
-        logError("uninstall: GetTempPath failed");
-        return 1;
-    }
-    std::string tmpExe = std::string(tmpDir) + "MagicRestoration-Uninstall.exe";
-    if (!CopyFileA(exePath().c_str(), tmpExe.c_str(), FALSE)) {
-        say("The uninstall helper could not be started. Delete " + root +
-            " by hand instead; the Settings entry is already removed.\n");
-        logError("uninstall: could not copy the helper to %s", tmpExe.c_str());
-        return 1;
-    }
-    std::string cmd = "\"" + tmpExe + "\" --uninstall-game-now \"" + root + "\"";
-    std::vector<char> cmdBuf(cmd.begin(), cmd.end());
+    // The folder path travels in an environment variable, so the command
+    // line needs no quoting of it at all.
+    SetEnvironmentVariableA("MTG_UNINSTALL_ROOT", root.c_str());
+    char sysDir[MAX_PATH];
+    UINT sn = GetSystemDirectoryA(sysDir, MAX_PATH);
+    std::string cmdExe = (sn > 0 && sn < MAX_PATH)
+                             ? std::string(sysDir) + "\\cmd.exe"
+                             : "cmd.exe";
+    std::string script =
+        "\"" + cmdExe + "\" /c title Uninstalling Magic: The Gathering "
+        "(1997) & ping -n 4 127.0.0.1 >nul & rmdir /s /q "
+        "\"%MTG_UNINSTALL_ROOT%\" & if exist \"%MTG_UNINSTALL_ROOT%\" "
+        "(echo Some files could not be removed. Close the game if it is "
+        "running, then delete the folder by hand.) else (echo The game "
+        "has been uninstalled.) & pause";
+    std::vector<char> cmdBuf(script.begin(), script.end());
     cmdBuf.push_back(0);
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
     std::memset(&si, 0, sizeof(si));
     si.cb = sizeof(si);
     std::memset(&pi, 0, sizeof(pi));
-    if (!CreateProcessA(tmpExe.c_str(), cmdBuf.data(), 0, 0, FALSE, 0, 0, 0,
-                        &si, &pi)) {
-        say("The uninstall helper could not be started. Delete " + root +
+    BOOL started = CreateProcessA(cmdExe.c_str(), cmdBuf.data(), 0, 0, FALSE,
+                                  CREATE_NEW_CONSOLE, 0, 0, &si, &pi);
+    DWORD err = started ? 0 : GetLastError();
+    SetEnvironmentVariableA("MTG_UNINSTALL_ROOT", 0);
+    if (!started) {
+        say("The removal window could not be started. Delete " + root +
             " by hand instead; the Settings entry is already removed.\n");
-        logError("uninstall: CreateProcess failed for %s", tmpExe.c_str());
+        logError("uninstall: CreateProcess(cmd) failed, error %lu",
+                 (unsigned long)err);
         return 1;
     }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
-    say("Removing the game...\n");
-    logInfo("uninstall: helper started for %s", root.c_str());
+    say("Removing the game in the window that just opened...\n");
+    logInfo("uninstall: removal window started for %s", root.c_str());
     return 0;
-}
-
-// Second half of the uninstall, run by the temporary copy once the
-// original has exited and released its files.
-inline int runUninstallGameNow(const std::string& rootArg) {
-    std::string root = stripTrailingSep(rootArg);
-    Sleep(1500);
-    bool gone = deleteTree(root) || !dirExists(root);
-    MoveFileExA(exePath().c_str(), 0, MOVEFILE_DELAY_UNTIL_REBOOT);
-    logInfo("uninstall: tree removal at %s -> %s", root.c_str(),
-            gone ? "gone" : "incomplete");
-    if (gone) {
-        say("\nThe game has been uninstalled.\n");
-        MessageBoxA(0, "The game has been uninstalled.",
-                    "Magic: The Gathering (1997)",
-                    MB_OK | MB_ICONINFORMATION);
-        return 0;
-    }
-    say("\nSome files at " + root + " could not be removed (the game may\n"
-        "still be running). Close it and delete the folder by hand.\n");
-    MessageBoxA(0,
-                "Some files could not be removed. Close the game if it "
-                "is running, then delete the folder by hand.",
-                "Magic: The Gathering (1997)", MB_OK | MB_ICONWARNING);
-    return 1;
 }
 
 // ------------------------------------------------------------------ main --

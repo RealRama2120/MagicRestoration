@@ -140,7 +140,6 @@ struct Options {
     bool setupShortcut = false;
     bool install = false;
     bool uninstallGame = false;
-    std::string uninstallNowRoot;
     bool help = false;
     bool verbose = true;
 };
@@ -1146,11 +1145,6 @@ bool parseArgs(int argc, char** argv, Options& o, std::string& problem) {
         else if (low == "--setup-shortcut" || low == "--setup-shortcuts") o.setupShortcut = true;
         else if (low == "--install") o.install = true;
         else if (low == "--uninstall-game") o.uninstallGame = true;
-        else if (low == "--uninstall-game-now") {
-            if (!inlineValue.empty()) o.uninstallNowRoot = inlineValue;
-            else if (i + 1 < argc) o.uninstallNowRoot = argv[++i];
-            else { problem = "--uninstall-game-now needs the install folder"; return false; }
-        }
         else if (low == "--verbose") o.verbose = true;
         else if (low == "--quiet") o.verbose = false;
         else if (low == "--game" || low == "--path") {
@@ -1218,7 +1212,6 @@ int main(int argc, char** argv) {
     int rc;
     if (o.diagnose) rc = diagnose(o);
     else if (o.setupShortcut) rc = setupShortcuts(o, mode);
-    else if (!o.uninstallNowRoot.empty()) rc = runUninstallGameNow(o.uninstallNowRoot);
     else if (o.uninstallGame) rc = runUninstallGame();
     else if (o.install) { rc = runInstall(o); if (rc == 0) rc = menu(o, mode); }
     else if (!o.target.empty()) rc = runTarget(*findTarget(o.target), o, mode);
