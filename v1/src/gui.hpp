@@ -19,6 +19,8 @@
 
 #include <commctrl.h>
 #include <shlobj.h>
+#include <shobjidl.h>
+#include <atomic>
 
 namespace {
 
@@ -26,16 +28,28 @@ const char* kGuiTitle = "Magic: The Gathering (1997) - Restoration";
 
 HWND g_mainWnd = 0;
 HWND g_hStatus = 0, g_hBig = 0, g_hDuel = 0, g_hDeck = 0, g_hShort = 0,
-     g_hUnin = 0, g_hMode = 0, g_hProg = 0, g_hProgLabel = 0;
+     g_hUnin = 0, g_hReinstall = 0, g_hMode = 0, g_hProg = 0,
+     g_hProgLabel = 0;
 HFONT g_fontUI = 0, g_fontBig = 0, g_fontTitle = 0;
 Options* g_guiOpts = 0;
 std::string g_guiMode = "fullscreen";
 bool g_guiInstalling = false;
 bool g_uninstallWantsExit = false;
+std::atomic<bool> g_installCancelFlag(false);
+bool g_closeAfterInstall = false;
+
+bool guiPollTick() {
+    for (int i = 0; i < 12; ++i) {
+        if (g_installCancelFlag.load()) return false;
+        Sleep(100);
+    }
+    return !g_installCancelFlag.load();
+}
+bool guiCancelCheck() { return g_installCancelFlag.load(); }
 
 enum {
     IDC_BIG = 1001, IDC_DUEL, IDC_DECK, IDC_SHORTCUTS, IDC_UNINSTALL,
-    IDC_MODE, IDC_STATUS
+    IDC_MODE, IDC_STATUS, IDC_REINSTALL
 };
 const UINT WM_INSTALL_PROGRESS = WM_APP + 1;
 const UINT WM_INSTALL_STATUS = WM_APP + 2;
@@ -105,15 +119,21 @@ void guiRefresh() {
                        : "The game is not installed yet. Put the Duels of "
                          "the Planeswalkers disc in your drive and click "
                          "Install.");
-    SetWindowTextA(g_hBig, installed ? "Campaign"
-                                     : "Install the game from the "
-                                       "original disc");
+    if (g_guiInstalling) {
+        SetWindowTextA(g_hBig, "Cancel the install");
+        EnableWindow(g_hBig, TRUE);
+    } else {
+        SetWindowTextA(g_hBig, installed ? "Campaign"
+                                         : "Install the game from the "
+                                           "original disc");
+        EnableWindow(g_hBig, TRUE);
+    }
     EnableWindow(g_hDuel, installed && !g_guiInstalling);
     EnableWindow(g_hDeck, installed && !g_guiInstalling);
     EnableWindow(g_hShort, installed && !g_guiInstalling);
     EnableWindow(g_hUnin,
                  (installed || uninstallEntryExists()) && !g_guiInstalling);
-    EnableWindow(g_hBig, !g_guiInstalling);
+    EnableWindow(g_hReinstall, installed && !g_guiInstalling);
 }
 
 void guiSetInstalling(bool on) {
@@ -135,8 +155,12 @@ DWORD WINAPI guiInstallThread(LPVOID) {
 void guiStartInstall() {
     g_guiInstalling = true;
     g_freshInstallDone = false;
+    g_installCancelFlag.store(false);
+    g_closeAfterInstall = false;
     g_saySink = guiInstallSay;
     g_installProgress = guiInstallProgress;
+    g_installPoll = guiPollTick;
+    g_installCancelled = guiCancelCheck;
     guiSetInstalling(true);
     HANDLE th = CreateThread(0, 0, guiInstallThread, 0, 0, 0);
     if (th) CloseHandle(th);
@@ -219,12 +243,14 @@ LRESULT CALLBACK guiWndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
             SendMessageA(g_hBig, WM_SETFONT, (WPARAM)g_fontBig, TRUE);
             struct Small { int id; const char* text; int x; int w; };
             const Small smalls[] = {
-                {IDC_DUEL, "Duel", 159, 150},
-                {IDC_DECK, "Deck Builder", 325, 170},
-                {IDC_SHORTCUTS, "Shortcuts", 511, 150},
-                {IDC_UNINSTALL, "Uninstall", 677, 170},
+                {IDC_DUEL, "Duel", 62, 130},
+                {IDC_DECK, "Deck Builder", 208, 150},
+                {IDC_REINSTALL, "Install from disc", 374, 170},
+                {IDC_SHORTCUTS, "Shortcuts", 560, 130},
+                {IDC_UNINSTALL, "Uninstall", 706, 140},
             };
-            HWND* slots[] = {&g_hDuel, &g_hDeck, &g_hShort, &g_hUnin};
+            HWND* slots[] = {&g_hDuel, &g_hDeck, &g_hReinstall,
+                             &g_hShort, &g_hUnin};
             for (size_t i = 0; i < sizeof(smalls) / sizeof(smalls[0]); ++i) {
                 *slots[i] = CreateWindowA(
                     "BUTTON", smalls[i].text, WS_CHILD | WS_VISIBLE |
@@ -267,10 +293,15 @@ LRESULT CALLBACK guiWndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_COMMAND: {
             int id = LOWORD(wp);
             if (id == IDC_BIG) {
-                if (!findGameDir(*g_guiOpts, false).empty())
+                if (g_guiInstalling) {
+                    g_installCancelFlag.store(true);
+                    EnableWindow(g_hBig, FALSE);
+                    SetWindowTextA(g_hProgLabel, "Stopping...");
+                } else if (!findGameDir(*g_guiOpts, false).empty()) {
                     guiLaunch(kTargets[1]);
-                else
+                } else {
                     guiStartInstall();
+                }
             } else if (id == IDC_DUEL) {
                 guiLaunch(kTargets[0]);
             } else if (id == IDC_DECK) {
@@ -282,6 +313,8 @@ LRESULT CALLBACK guiWndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
                               "Magic Duel and Magic Deck Builder."
                             : "The shortcuts could not be created. See "
                               "the log in the mod folder's logs folder.");
+            } else if (id == IDC_REINSTALL) {
+                guiStartInstall();
             } else if (id == IDC_UNINSTALL) {
                 guiUninstallClicked();
             } else if (id == IDC_MODE && HIWORD(wp) == CBN_SELCHANGE) {
@@ -312,8 +345,15 @@ LRESULT CALLBACK guiWndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
             int rc = (int)wp;
             g_saySink = 0;
             g_installProgress = 0;
+            g_installPoll = 0;
+            g_installCancelled = 0;
             g_guiInstalling = false;
             guiSetInstalling(false);
+            if (g_closeAfterInstall) {
+                g_closeAfterInstall = false;
+                DestroyWindow(wnd);
+                return 0;
+            }
             if (rc == 0 && g_freshInstallDone) {
                 g_freshInstallDone = false;
                 if (guiAskYesNo("The game is installed. Add desktop "
@@ -325,10 +365,13 @@ LRESULT CALLBACK guiWndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_CLOSE:
-            if (g_guiInstalling &&
-                !guiAskYesNo("An install is running. Stop anyway?",
-                             false))
+            if (g_guiInstalling) {
+                g_installCancelFlag.store(true);
+                g_closeAfterInstall = true;
+                EnableWindow(g_hBig, FALSE);
+                SetWindowTextA(g_hProgLabel, "Stopping...");
                 return 0;
+            }
             DestroyWindow(wnd);
             return 0;
         case WM_DESTROY:
@@ -344,7 +387,13 @@ struct InputDlg {
     std::string text;
     bool stopped = false;
     bool done = false;
-    HWND edit = 0;
+    HWND edit = 0, label = 0, okBtn = 0, stopBtn = 0;
+    // Numbered-options prompts ("  1  Do this") render as one
+    // button per option instead of a type-the-number box.
+    bool choice = false;
+    std::string head;
+    std::vector<std::pair<std::string, std::string> > options;
+    std::vector<HWND> optBtns;
 };
 
 LRESULT CALLBACK inputWndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -355,27 +404,50 @@ LRESULT CALLBACK inputWndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
             st = (InputDlg*)cs->lpCreateParams;
             SetWindowLongPtrA(wnd, GWLP_USERDATA, (LONG_PTR)st);
             HINSTANCE hi = cs->hInstance;
-            HWND label = CreateWindowA(
-                "STATIC", st->prompt.c_str(), WS_CHILD | WS_VISIBLE |
-                SS_LEFT, 18, 14, 504, 96, wnd, 0, hi, 0);
-            SendMessageA(label, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+            st->label = CreateWindowA(
+                "STATIC",
+                (st->choice ? st->head : st->prompt).c_str(),
+                WS_CHILD | WS_VISIBLE | SS_LEFT, 18, 14, 524, 150, wnd,
+                0, hi, 0);
+            SendMessageA(st->label, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+            if (st->choice) {
+                for (size_t i = 0; i < st->options.size(); ++i) {
+                    HWND b = CreateWindowA(
+                        "BUTTON", st->options[i].second.c_str(),
+                        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 18,
+                        100 + (int)i * 44, 524, 36, wnd,
+                        (HMENU)(INT_PTR)(300 + (int)i), hi, 0);
+                    SendMessageA(b, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+                    st->optBtns.push_back(b);
+                }
+                return 0;
+            }
             st->edit = CreateWindowA(
                 "EDIT", "", WS_CHILD | WS_VISIBLE | WS_BORDER |
-                ES_AUTOHSCROLL, 18, 118, 504, 26, wnd, (HMENU)100, hi, 0);
+                ES_AUTOHSCROLL, 18, 176, 524, 26, wnd, (HMENU)100, hi, 0);
             SendMessageA(st->edit, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
-            HWND ok = CreateWindowA("BUTTON", "Continue", WS_CHILD |
-                                    WS_VISIBLE | BS_DEFPUSHBUTTON, 268,
-                                    160, 120, 32, wnd, (HMENU)IDOK, hi, 0);
-            SendMessageA(ok, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
-            HWND stop = CreateWindowA("BUTTON", "Stop", WS_CHILD |
-                                      WS_VISIBLE | BS_PUSHBUTTON, 402,
-                                      160, 120, 32, wnd, (HMENU)IDCANCEL,
-                                      hi, 0);
-            SendMessageA(stop, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+            st->okBtn = CreateWindowA("BUTTON", "Continue", WS_CHILD |
+                                      WS_VISIBLE | BS_DEFPUSHBUTTON, 286,
+                                      222, 120, 34, wnd, (HMENU)IDOK, hi,
+                                      0);
+            SendMessageA(st->okBtn, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+            st->stopBtn = CreateWindowA("BUTTON", "Stop", WS_CHILD |
+                                        WS_VISIBLE | BS_PUSHBUTTON, 420,
+                                        222, 120, 34, wnd,
+                                        (HMENU)IDCANCEL, hi, 0);
+            SendMessageA(st->stopBtn, WM_SETFONT, (WPARAM)g_fontUI,
+                         TRUE);
             SetFocus(st->edit);
             return 0;
         }
         case WM_COMMAND:
+            if (st && st->choice && LOWORD(wp) >= 300 &&
+                LOWORD(wp) < 300 + (int)st->options.size()) {
+                st->text = st->options[LOWORD(wp) - 300].first;
+                st->done = true;
+                DestroyWindow(wnd);
+                return 0;
+            }
             if (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL) {
                 if (st) {
                     st->stopped = LOWORD(wp) == IDCANCEL;
@@ -413,6 +485,29 @@ bool guiAskYesNo(const std::string& question, bool dflt) {
            IDYES;
 }
 
+// The input dialog shows only the current question: the last
+// blank-line-separated block of the say() transcript. The running
+// commentary before it (the install intro, retry reasons) already
+// streamed across the main window's status line while it happened.
+std::string dialogText(const std::string& s) {
+    std::string out = s;
+    while (!out.empty() && (out[out.size() - 1] == '\n' ||
+                            out[out.size() - 1] == ' ' ||
+                            out[out.size() - 1] == '>'))
+        out.erase(out.size() - 1);
+    size_t split = out.rfind("\n\n");
+    if (split != std::string::npos) out = out.substr(split + 2);
+    while (!out.empty() && (out[0] == '\n' || out[0] == ' '))
+        out.erase(out.begin());
+    if (out.size() > 900) {
+        out = out.substr(out.size() - 900);
+        size_t nl = out.find('\n');
+        if (nl != std::string::npos && nl < 120)
+            out = out.substr(nl + 1);
+    }
+    return out;
+}
+
 std::string guiReadLine(const std::string& prompt) {
     static bool registered = false;
     HINSTANCE hi = GetModuleHandleA(0);
@@ -431,9 +526,52 @@ std::string guiReadLine(const std::string& prompt) {
         g_fontUI = CreateFontA(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0,
                                DEFAULT_CHARSET, 0, 0, 0, 0, "Segoe UI");
     InputDlg st;
-    st.prompt = oneLine(prompt);
+    st.prompt = dialogText(prompt);
     if (st.prompt.empty()) st.prompt = "Press Continue when you are ready.";
-    int w = 540, h = 232;
+    {
+        // A prompt carrying numbered options becomes buttons: nobody
+        // should have to guess whether to type the number first.
+        std::vector<std::string> lines;
+        std::string cur;
+        for (size_t i = 0; i <= st.prompt.size(); ++i) {
+            if (i == st.prompt.size() || st.prompt[i] == '\n') {
+                lines.push_back(cur);
+                cur.clear();
+            } else {
+                cur += st.prompt[i];
+            }
+        }
+        std::string head;
+        bool seenOpt = false;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            std::string tr = trim(lines[i]);
+            bool isOpt = false;
+            if (tr.size() >= 4 &&
+                std::isdigit((unsigned char)tr[0])) {
+                size_t j = 1;
+                while (j < tr.size() && tr[j] == ' ') ++j;
+                if (j >= 3 && j < tr.size()) {
+                    st.options.push_back(
+                        std::make_pair(std::string(1, tr[0]),
+                                       tr.substr(j)));
+                    isOpt = true;
+                    seenOpt = true;
+                }
+            }
+            if (!isOpt && !tr.empty()) {
+                if (!head.empty()) head += "\n";
+                head += lines[i];
+            }
+            (void)seenOpt;
+        }
+        if (st.options.size() >= 2) {
+            st.choice = true;
+            st.head = head;
+        } else {
+            st.options.clear();
+        }
+    }
+    int w = 560, h = 330;
     int x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
     int y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
     HWND owner = g_mainWnd;
@@ -441,16 +579,99 @@ std::string guiReadLine(const std::string& prompt) {
                                kGuiTitle, WS_POPUP | WS_CAPTION |
                                WS_SYSMENU, x, y, w, h, owner, 0, hi, &st);
     if (!wnd) return std::string();
+    // Measure the prompt text and grow the dialog so all of it is
+    // visible: a fixed-height label clipped the longer questions
+    // (Harry's runs, 2026-12-24). Controls move down as one block.
+    {
+        HDC dc = GetDC(wnd);
+        HFONT oldFont = (HFONT)SelectObject(dc, g_fontUI);
+        RECT rc = {0, 0, 524, 0};
+        DrawTextA(dc,
+                  (st.choice ? st.head : st.prompt).c_str(), -1, &rc,
+                  DT_LEFT | DT_WORDBREAK | DT_CALCRECT);
+        SelectObject(dc, oldFont);
+        ReleaseDC(wnd, dc);
+        int labelH = rc.bottom < 20 ? 20 : (rc.bottom > 320 ? 320
+                                                           : rc.bottom);
+        int clientBottom;
+        SetWindowPos(st.label, 0, 18, 14, 524, labelH, SWP_NOZORDER);
+        if (st.choice) {
+            int btnY = 14 + labelH + 14;
+            for (size_t i = 0; i < st.optBtns.size(); ++i) {
+                SetWindowPos(st.optBtns[i], 0, 18, btnY, 524, 36,
+                             SWP_NOZORDER);
+                btnY += 44;
+            }
+            clientBottom = btnY - 8 + 16;
+        } else {
+            int editY = 14 + labelH + 12;
+            int btnY = editY + 26 + 14;
+            SetWindowPos(st.edit, 0, 18, editY, 524, 26, SWP_NOZORDER);
+            SetWindowPos(st.okBtn, 0, 286, btnY, 120, 34, SWP_NOZORDER);
+            SetWindowPos(st.stopBtn, 0, 420, btnY, 120, 34,
+                         SWP_NOZORDER);
+            clientBottom = btnY + 34 + 16;
+        }
+        RECT wr = {0, 0, w - 16, clientBottom};
+        AdjustWindowRectEx(&wr, WS_POPUP | WS_CAPTION | WS_SYSMENU, FALSE,
+                           WS_EX_DLGMODALFRAME);
+        int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
+        SetWindowPos(wnd, 0, (GetSystemMetrics(SM_CXSCREEN) - ww) / 2,
+                     (GetSystemMetrics(SM_CYSCREEN) - wh) / 2, ww, wh,
+                     SWP_NOZORDER);
+    }
     if (owner) EnableWindow(owner, FALSE);
     ShowWindow(wnd, SW_SHOW);
     SetForegroundWindow(wnd);
     MSG m;
     while (!st.done && GetMessageA(&m, 0, 0, 0)) {
+        if (IsDialogMessageA(wnd, &m)) continue;
         TranslateMessage(&m);
         DispatchMessageA(&m);
     }
     if (owner) EnableWindow(owner, TRUE);
     return st.stopped ? "q" : st.text;
+}
+
+// ------------------------------------------- visual prompt primitives --
+bool confirmDeleteTree(const std::string& root) {
+    std::string q = "Delete " + root +
+                    " and everything in it, then install fresh from "
+                    "the disc?";
+    return MessageBoxA(g_mainWnd, q.c_str(), kGuiTitle,
+                       MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 |
+                           MB_SETFOREGROUND) == IDYES;
+}
+
+std::string askFolderPath(const std::string& prompt) {
+    std::string out;
+    HRESULT initHr = CoInitializeEx(0, COINIT_APARTMENTTHREADED);
+    IFileOpenDialog* dlg = 0;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, 0,
+                                   CLSCTX_INPROC_SERVER,
+                                   IID_PPV_ARGS(&dlg))) && dlg) {
+        DWORD opts = 0;
+        dlg->GetOptions(&opts);
+        dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+        std::wstring wtitle(prompt.begin(), prompt.end());
+        dlg->SetTitle(wtitle.c_str());
+        if (SUCCEEDED(dlg->Show(g_mainWnd))) {
+            IShellItem* item = 0;
+            if (SUCCEEDED(dlg->GetResult(&item)) && item) {
+                PWSTR path = 0;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH,
+                                                   &path)) && path) {
+                    std::wstring wpath(path);
+                    out.assign(wpath.begin(), wpath.end());
+                    CoTaskMemFree(path);
+                }
+                item->Release();
+            }
+        }
+        dlg->Release();
+    }
+    if (SUCCEEDED(initHr)) CoUninitialize();
+    return out;
 }
 
 // ------------------------------------------------- GUI uninstaller -------
@@ -788,6 +1009,11 @@ int runGui(Options& o, const std::string& mode) {
                                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU |
                                 WS_MINIMIZEBOX, x, y, w, h, 0, 0, hi, 0);
     if (!g_mainWnd) return 1;
+    // WM_CREATE fired during CreateWindowEx, while g_mainWnd was
+    // still 0, so the refresh in there was a no-op and the status
+    // line and big button started blank. Refresh now that the
+    // handle exists. (Found by Harry's first GUI run, 2026-12-24.)
+    guiRefresh();
     ShowWindow(g_mainWnd, SW_SHOW);
     SetForegroundWindow(g_mainWnd);
     MSG m;

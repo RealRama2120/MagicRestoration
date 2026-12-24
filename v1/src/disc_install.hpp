@@ -215,6 +215,11 @@ inline void (*g_installProgress)(int done, int total) = nullptr;
 // Set when a full from-disc extraction completes, so the GUI can offer
 // desktop shortcuts exactly once, right after a fresh install.
 inline bool g_freshInstallDone = false;
+// GUI hooks for the disc wait and for cancelling mid-install: the
+// poll hook waits one tick (false means the user cancelled), the
+// cancelled hook is checked between files during extraction.
+inline bool (*g_installPoll)() = nullptr;
+inline bool (*g_installCancelled)() = nullptr;
 
 inline bool registerUninstallEntry(const std::string& root,
                                    const std::string& programDir) {
@@ -349,15 +354,13 @@ inline int runInstall(const Options& o) {
             for (size_t i = 0; i < files.size(); ++i) if (files[i].hashOk) ++okCount;
             if (okCount == (int)files.size()) {
                 if (iequals(stripTrailingSep(found), "C:\\Magic\\Program")) {
+                    // No early return: the player may want a different
+                    // home for it. The destination loop below recognises
+                    // the verified copy if C:\\Magic is picked again
+                    // and stops there with nothing to do.
                     say("\nThe game is already installed and verified at " + found +
-                        " - nothing to do.\n");
-                    if (registerUninstallEntry(dirName(stripTrailingSep(found)),
-                                               stripTrailingSep(found)))
-                        say("Its entry in Settings > Apps is in place, so it can\n"
-                            "be removed there.\n");
-                    if (!iequals(g_ini.get("game", "path"), found))
-                        iniWriteValue("game", "path", found);
-                    return 0;
+                        ". Picking C:\\Magic below leaves it exactly as "
+                        "it is.\n");
                 }
                 say("\nThe game is already installed and verified at " + found + ".\n"
                     "Installing from the disc puts a fresh copy in C:\\Magic and\n"
@@ -374,8 +377,33 @@ inline int runInstall(const Options& o) {
         }
     }
 
+    std::string root;        // e.g. C:\Magic, chosen just below
+    // ------------------------------------------- choose where it goes --
+    // Asked on every install, defaulting to the recommended
+    // C:\\Magic. A numbered prompt, so the GUI renders it as
+    // buttons. Long paths are policed by the sanity check in the
+    // destination loop below (the full UIStrings.txt path must stay
+    // under 128 characters), which explains itself and offers the
+    // folder picker again.
+    {
+        say("\nWhere should the game go?\n"
+            "  1  C:\\Magic (recommended)\n"
+            "  2  Choose a different folder\n"
+            "  3  Stop here\n> ");
+        std::string a = toLower(readLine());
+        if (a == "2") {
+            std::string typed = askFolderPath(
+                "Choose where the game should go. A short folder "
+                "works best, like C:\\Games\\Magic: the game "
+                "cannot handle long paths.");
+            if (typed.empty()) return 1;
+            root = stripTrailingSep(typed);
+        } else if (a != "1") {
+            return 1;
+        }
+    }
+
     // ---------------------------------------------------- choose the home --
-    std::string root;        // e.g. C:\Magic
     std::string programDir;  // root + \Program
     for (;;) {
         if (root.empty()) root = "C:\\Magic";
@@ -397,8 +425,7 @@ inline int runInstall(const Options& o) {
                 "  3  Stop here\n> ");
             std::string a = toLower(readLine());
             if (a == "1") {
-                say("Type DELETE to remove " + root + " and everything in it:\n> ");
-                if (toLower(readLine()) != "delete") {
+                if (!confirmDeleteTree(root)) {
                     say("Nothing was deleted.\n");
                     return 1;
                 }
@@ -409,12 +436,11 @@ inline int runInstall(const Options& o) {
                     return 1;
                 }
             } else if (a == "2") {
-                say("Type the folder to install into (the game goes in its Program\n"
-                    "subfolder; short and plain, like C:\\Games\\Magic):\n> ");
-                std::string typed = trim(readLine());
+                std::string typed = askFolderPath(
+                    "Choose the folder to install into. The game goes "
+                    "in its Program subfolder; short and plain, like "
+                    "C:\\Games\\Magic.");
                 if (typed.empty()) return 1;
-                if (typed.size() >= 2 && typed.front() == '"' && typed.back() == '"')
-                    typed = typed.substr(1, typed.size() - 2);
                 root = stripTrailingSep(typed);
                 continue;
             } else {
@@ -427,9 +453,10 @@ inline int runInstall(const Options& o) {
         if (!isPrintableAscii(root) || ui.size() >= 128) {
             say("\nThat folder will not do: the game's own buffers need a short,\n"
                 "plain-ASCII path (the full path to UIStrings.txt must stay under\n"
-                "128 characters, and this one is " + std::to_string(ui.size()) + ").\n"
-                "Type a different folder:\n> ");
-            std::string typed = trim(readLine());
+                "128 characters, and this one is " + std::to_string(ui.size()) + ").\n");
+            std::string typed = askFolderPath(
+                "That folder will not do: the game needs a short, "
+                "plain path. Choose a different folder.");
             if (typed.empty()) return 1;
             root = stripTrailingSep(typed);
             continue;
@@ -450,9 +477,10 @@ inline int runInstall(const Options& o) {
             }
         }
         if (!ensureDirDeep(programDir)) {
-            say("\nWindows would not let me create " + programDir + ".\n"
-                "Type a different folder to install into, or press Enter to stop:\n> ");
-            std::string typed = trim(readLine());
+            say("\nWindows would not let me create " + programDir + ".\n");
+            std::string typed = askFolderPath(
+                "Windows would not let me create " + programDir +
+                ". Choose a different folder to install into.");
             if (typed.empty()) return 1;
             root = stripTrailingSep(typed);
             continue;
@@ -461,31 +489,58 @@ inline int runInstall(const Options& o) {
     }
 
     // --------------------------------------------------------- find disc --
+    // Poll for the disc: the window reports what the drive is doing
+    // and the install continues on its own when the right disc
+    // appears. No "press Enter" step anywhere (Harry, 2026-12-24:
+    // make it all visual and easy).
     std::string drive;
-    for (;;) {
-        say("\nInsert the Duels of the Planeswalkers disc (the combined edition,\n"
-            "printed ID 0-506-47-101), then press Enter. Q stops.\n> ");
-        std::string a = toLower(readLine());
-        if (a == "q" || a == "quit") return 1;
-        DiscScan scan = scanDisc();
-        logInfo("install: disc scan state=%d drive=%s", (int)scan.state,
-                scan.drive.c_str());
-        if (scan.state == DiscState::ready) { drive = scan.drive; break; }
-        switch (scan.state) {
-            case DiscState::noDrive:
-                say("Windows could not find a CD or DVD drive. Connect your drive,\n"
-                    "then press Enter to try again.\n");
+    {
+        int lastState = -1;
+        for (;;) {
+            DiscScan scan = scanDisc();
+            if (scan.state == DiscState::ready) {
+                logInfo("install: disc scan state=%d drive=%s",
+                        (int)scan.state, scan.drive.c_str());
+                drive = scan.drive;
                 break;
-            case DiscState::empty:
-                say("Your CD or DVD drive is empty.\n");
-                break;
-            case DiscState::wrongDisc:
-                say("The disc in the drive is not the Duels of the Planeswalkers\n"
-                    "game disc.\n");
-                break;
-            default:
-                say("The disc in the drive could not be read.\n");
-                break;
+            }
+            if ((int)scan.state != lastState) {
+                lastState = (int)scan.state;
+                logInfo("install: disc scan state=%d drive=%s",
+                        (int)scan.state, scan.drive.c_str());
+                switch (scan.state) {
+                    case DiscState::noDrive:
+                        say("\nNo CD or DVD drive was found. Connect one "
+                            "and the install will continue on its own.\n");
+                        break;
+                    case DiscState::empty:
+                        say("\nWaiting for the disc. Insert the Duels of "
+                            "the Planeswalkers disc (the combined edition, "
+                            "printed ID 0-506-47-101) and the install will "
+                            "continue on its own.\n");
+                        break;
+                    case DiscState::wrongDisc:
+                        say("\nThat disc is not the Duels of the "
+                            "Planeswalkers game disc. Swap it and the "
+                            "install will continue on its own.\n");
+                        break;
+                    default:
+                        say("\nThat disc could not be read. Reinsert it "
+                            "and the install will continue on its own.\n");
+                        break;
+                }
+            }
+            bool keepWaiting;
+            if (g_installPoll) {
+                keepWaiting = g_installPoll();
+            } else {
+                Sleep(1200);
+                keepWaiting = true;
+            }
+            if (!keepWaiting) {
+                logInfo("install: cancelled while waiting for the disc");
+                return 1;
+            }
         }
     }
 
@@ -575,6 +630,11 @@ inline int runInstall(const Options& o) {
                 std::to_string(kDiscFileCount) + " game files\n");
         if (g_installProgress)
             g_installProgress((int)i + 1, (int)kDiscFileCount);
+        if (g_installCancelled && g_installCancelled()) {
+            failWhat = "cancelled by you";
+            failed = true;
+            break;
+        }
     }
     std::fclose(cab);
     if (failed) {

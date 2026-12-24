@@ -156,6 +156,11 @@ Ini         g_ini;
 bool guiAskYesNo(const std::string& question, bool dflt);
 std::string guiReadLine(const std::string& prompt);
 void guiInfo(const std::string& text);
+// Visual replacements for the old typed answers: a warning dialog
+// for deleting a folder tree, and the Windows folder picker for
+// choosing a folder. Defined in gui.hpp.
+bool confirmDeleteTree(const std::string& root);
+std::string askFolderPath(const std::string& prompt);
 
 bool g_dialogIo = true;   // this build has no console; dialogs always
 bool g_autoYes = false;   // --yes: take the default, never prompt
@@ -263,18 +268,17 @@ std::string findGameDir(const Options& o, bool mayPrompt) {
             logWarn("configured game folder does not contain the game: %s", c[i].c_str());
     }
     if (!mayPrompt) return std::string();
-    say("\nI could not find the game by myself.\n"
-        "Type the folder that contains magic.exe and shandalar.exe\n"
-        "(usually something like C:\\Magic\\Program), or press Enter to stop:\n> ");
+    std::string prompt =
+        "Select the folder the game is in (it contains magic.exe and "
+        "shandalar.exe, usually C:\\Magic\\Program).";
     for (int tries = 0; tries < 3; ++tries) {
-        std::string typed = readLine();
+        std::string typed = askFolderPath(prompt);
         if (typed.empty()) return std::string();
-        if (typed.size() >= 2 && typed.front() == '"' && typed.back() == '"')
-            typed = typed.substr(1, typed.size() - 2);
         std::string hit = asGameDir(typed);
         if (!hit.empty()) return hit;
-        say("There is no magic.exe and shandalar.exe in \"" + typed +
-            "\" or its Program folder.\nTry again, or press Enter to stop:\n> ");
+        prompt = "There is no game in \"" + typed +
+                 "\". Select the folder that contains magic.exe and "
+                 "shandalar.exe.";
     }
     return std::string();
 }

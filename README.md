@@ -30,10 +30,15 @@ Grab the latest release, unzip it anywhere (a short path such as
 - The disc is needed only to install; it does **not** need to be in
   the drive to play
 
-If the game is not installed yet, the launcher's menu offers to
-install it from the disc: it verifies the disc is the supported
-edition, copies the game to `C:\Magic`, and checks every one of the
-1,365 files as it goes. Nothing is written to the registry.
+If the game is not installed yet, the launcher window offers to
+install it from the disc: it asks where the game should go
+(`C:\Magic` is the suggested home; you can pick a different
+folder), verifies the disc is the supported edition, copies the
+game there, and checks every one of the 1,365 files as it goes.
+At the end it asks whether you want desktop shortcuts. The only
+registry write is the standard uninstall entry under your own
+account, so the game appears in Settings > Apps and can be
+removed there.
 
 For owners of the original 1997 release on two separate
 discs is not supported yet. Those discs contain different game
@@ -62,8 +67,9 @@ set is planned for a later release.
 - **Every part of the game is covered**: the fixes follow the game's
   child programs (campaign, duels, deck builder, FaceMaker).
 
-Display modes (fullscreen / windowed / native) and other options live
-in `mtg-restoration.ini`, documented in the file itself.
+Display modes (fullscreen / windowed / native) are picked from
+the launcher window's Display dropdown; other options live in
+`mtg-restoration.ini`, documented in the file itself.
 
 ## Status
 
