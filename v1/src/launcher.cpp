@@ -24,10 +24,13 @@
 //     file-only extraction does not create it, every working copy added it).
 //   * Removes HKCU Manalink=on, and only that one value. The installer set
 //     it; with it on, magic.exe can WinExec manalink.exe into a disabled
-//     DirectPlay dependency. Absent is the proven configuration. We write no
-//     other registry value anywhere, ever: no Path, no SerialNumber, no OS
+//     DirectPlay dependency. Absent is the proven configuration. The launch
+//     path writes no other registry value: no Path, no SerialNumber, no OS
 //     identity, no HKLM at all, no admin rights. The game creates its own
-//     HKCU settings from empty, which is what October proved.
+//     HKCU settings from empty, which is what October proved. (The one
+//     registry write in the whole product is the disc installer's
+//     per-user uninstall entry, so an install shows in Settings > Apps;
+//     see disc_install.hpp.)
 //   * Drops __COMPAT_LAYER from the child's environment (required absent in
 //     the proven runs) and passes MTGFIX_* down.
 //   * Owns the display around the run. Campaign and FaceMaker really do
@@ -136,6 +139,8 @@ struct Options {
     bool diagnose = false;
     bool setupShortcut = false;
     bool install = false;
+    bool uninstallGame = false;
+    std::string uninstallNowRoot;
     bool help = false;
     bool verbose = true;
 };
@@ -1067,10 +1072,13 @@ void printHelp() {
         "  --diagnose           write logs\\diagnostics.txt and print it\n"
         "  --setup-shortcut     put Shandalar, Magic Duel and Deck Builder on the Desktop\n"
         "  --install            install the game from the original disc\n"
+        "  --uninstall-game     remove a game install made from the disc\n"
+        "                       (this is what Settings > Apps runs)\n"
         "  --help               this\n\n"
         "Config: mtg-restoration.ini next to this program. Logs: the logs folder.\n"
-        "Your game files are never modified, no registry values are written, and no\n"
-        "administrator rights are needed.\n");
+        "Your game files are never modified and no administrator rights are needed.\n"
+        "The only registry write anywhere is the disc installer's standard uninstall\n"
+        "entry under your own account, so the game can be removed from Settings.\n");
 }
 
 std::string chooseMode(std::string mode) {
@@ -1137,6 +1145,12 @@ bool parseArgs(int argc, char** argv, Options& o, std::string& problem) {
         else if (low == "--diagnose" || low == "--diagnostics") o.diagnose = true;
         else if (low == "--setup-shortcut" || low == "--setup-shortcuts") o.setupShortcut = true;
         else if (low == "--install") o.install = true;
+        else if (low == "--uninstall-game") o.uninstallGame = true;
+        else if (low == "--uninstall-game-now") {
+            if (!inlineValue.empty()) o.uninstallNowRoot = inlineValue;
+            else if (i + 1 < argc) o.uninstallNowRoot = argv[++i];
+            else { problem = "--uninstall-game-now needs the install folder"; return false; }
+        }
         else if (low == "--verbose") o.verbose = true;
         else if (low == "--quiet") o.verbose = false;
         else if (low == "--game" || low == "--path") {
@@ -1204,8 +1218,11 @@ int main(int argc, char** argv) {
     int rc;
     if (o.diagnose) rc = diagnose(o);
     else if (o.setupShortcut) rc = setupShortcuts(o, mode);
+    else if (!o.uninstallNowRoot.empty()) rc = runUninstallGameNow(o.uninstallNowRoot);
+    else if (o.uninstallGame) rc = runUninstallGame();
     else if (o.install) { rc = runInstall(o); if (rc == 0) rc = menu(o, mode); }
     else if (!o.target.empty()) rc = runTarget(*findTarget(o.target), o, mode);
+    else if (isUninstallerInvocation()) rc = runUninstallGame();
     else rc = menu(o, mode);
     logInfo("=== launcher exiting with %d", rc);
     return rc;

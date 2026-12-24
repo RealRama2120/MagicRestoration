@@ -4,10 +4,12 @@
 // it, so a restoration that cannot install from the disc is a restoration
 // nobody can use. This is that missing half. It copies the game from the
 // player's own Duels of the Planeswalkers v3.0 disc into a short folder
-// (C:\Magic by default), checking every file's SHA-256 as it is produced,
-// and writes nothing to the registry - the launcher's in-memory fixes
-// already cover the gates the 1998 installer used the registry for
-// (research/REGISTRY-INSTALL.md 0.1/2.2).
+// (C:\Magic by default), checking every file's SHA-256 as it is produced.
+// It writes exactly one thing to the registry: the standard per-user
+// uninstall entry further down this file, so the install shows in
+// Settings > Apps like any installed program. The launcher's in-memory
+// fixes already cover the gates the 1998 installer used the registry for
+// (research/REGISTRY-INSTALL.md 0.1/2.2), so nothing else is needed.
 //
 // The disc knowledge - the file catalog, the cabinet span table, the
 // inflate reader, the drive-scan shape - comes from the project's research
@@ -173,6 +175,186 @@ inline bool copyLooseFile(const std::string& src, const std::string& dst,
     return ok;
 }
 
+// ------------------------------------------------------- uninstall entry --
+// A copy of this program sits next to the installed game as Uninstall.exe,
+// and one per-user registry key points Settings > Apps at it. Per-user
+// (HKCU) means no administrator rights, and the key lives under the
+// player's own account like the rest of the product's footprint. The entry
+// covers only installs this launcher made; a game folder the player
+// installed some other way is never registered (and never deleted).
+inline const char* kUninstallKeyPath =
+    "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\MagicRestorationGame";
+
+inline std::string uninstallStringFor(const std::string& root) {
+    return "\"" + joinPath(root, "Uninstall.exe") + "\" --uninstall-game";
+}
+
+inline bool isUninstallerName(const std::string& exeFileName) {
+    return iequals(stripExtension(baseName(exeFileName)), "Uninstall");
+}
+
+// True when this process is the copy installed as Uninstall.exe, however
+// it was started (Settings runs it with --uninstall-game; a double-click
+// runs it bare, and should still offer the uninstall, not the menu).
+inline bool isUninstallerInvocation() { return isUninstallerName(exePath()); }
+
+inline void regSetString(HKEY k, const char* name, const std::string& v) {
+    RegSetValueExA(k, name, 0, REG_SZ, (const BYTE*)v.c_str(),
+                   (DWORD)v.size() + 1);
+}
+inline void regSetDword(HKEY k, const char* name, DWORD v) {
+    RegSetValueExA(k, name, 0, REG_DWORD, (const BYTE*)&v, sizeof(v));
+}
+
+// Copy this program next to the game and (re)write the Settings entry.
+// Idempotent: re-running an install refreshes both. False on failure; the
+// install itself still counts, the entry is a courtesy.
+inline bool registerUninstallEntry(const std::string& root,
+                                   const std::string& programDir) {
+    std::string un = joinPath(root, "Uninstall.exe");
+    if (!iequals(exePath(), un)) {
+        if (!CopyFileA(exePath().c_str(), un.c_str(), FALSE)) {
+            logError("install: could not place the uninstaller at %s",
+                     un.c_str());
+            return false;
+        }
+    }
+    HKEY k = 0;
+    if (RegCreateKeyExA(HKEY_CURRENT_USER, kUninstallKeyPath, 0, 0, 0,
+                        KEY_WRITE, 0, &k, 0) != ERROR_SUCCESS) {
+        logError("install: could not open the uninstall registry key");
+        return false;
+    }
+    unsigned long long total = 0;
+    for (size_t i = 0; i < kDiscFileCount; ++i) total += kDiscFiles[i].bytes;
+    regSetString(k, "DisplayName", "Magic: The Gathering (1997)");
+    regSetString(k, "Publisher", "MicroProse");
+    regSetString(k, "DisplayVersion", "3.0");
+    regSetString(k, "InstallLocation", root);
+    regSetString(k, "UninstallString", uninstallStringFor(root));
+    regSetString(k, "DisplayIcon", joinPath(programDir, "magic.exe") + ",0");
+    regSetDword(k, "NoModify", 1);
+    regSetDword(k, "NoRepair", 1);
+    regSetDword(k, "EstimatedSize", (DWORD)(total / 1024));
+    RegCloseKey(k);
+    logInfo("install: uninstall entry registered for %s", root.c_str());
+    return true;
+}
+
+inline void removeUninstallEntry() {
+    RegDeleteTreeA(HKEY_CURRENT_USER, kUninstallKeyPath);
+}
+
+// The Settings > Apps uninstall: confirm, drop the entry, then hand the
+// folder deletion to a temporary copy of this program (this exe lives
+// inside the folder being deleted, and a running program cannot delete
+// itself). The temporary copy finishes the job and schedules its own
+// deletion at the next restart.
+inline int runUninstallGame() {
+    std::string root;
+    HKEY k = 0;
+    if (RegOpenKeyExA(HKEY_CURRENT_USER, kUninstallKeyPath, 0, KEY_READ,
+                      &k) == ERROR_SUCCESS) {
+        std::vector<char> buf(1024, 0);
+        DWORD type = 0, cb = (DWORD)buf.size() - 1;
+        if (RegQueryValueExA(k, "InstallLocation", 0, &type,
+                             (BYTE*)buf.data(), &cb) == ERROR_SUCCESS &&
+            type == REG_SZ)
+            root = buf.data();
+        RegCloseKey(k);
+    }
+    if (root.empty()) root = exeDir();
+    root = stripTrailingSep(root);
+    std::string programDir = joinPath(root, "Program");
+    logInfo("uninstall: root=%s", root.c_str());
+    say("\nUninstall the game\n"
+        "------------------\n");
+    if (!dirExists(programDir)) {
+        say("The game folder at " + root + " is already gone, so there is\n"
+            "nothing to delete. The Settings entry has been removed.\n");
+        removeUninstallEntry();
+        return 0;
+    }
+    if (!fileExists(joinPath(programDir, "magic.exe")) &&
+        !fileExists(joinPath(programDir, "shandalar.exe"))) {
+        say(root + " does not look like a game install (no game programs\n"
+            "in its Program folder), so nothing was deleted and the\n"
+            "Settings entry was left as it is.\n");
+        logError("uninstall: %s does not look like an install; refused",
+                 root.c_str());
+        return 1;
+    }
+    say("This removes the game installed at " + root + ", including any\n"
+        "saved games stored inside that folder. The restoration package\n"
+        "itself (wherever you unzipped it) is not touched.\n");
+    if (!askYesNo("Remove the game at " + root + "?", false)) {
+        say("Nothing was removed.\n");
+        return 0;
+    }
+    removeUninstallEntry();
+    char tmpDir[MAX_PATH];
+    DWORD tn = GetTempPathA(MAX_PATH, tmpDir);
+    if (tn == 0 || tn >= MAX_PATH) {
+        say("Windows did not provide a temporary folder, so the uninstall\n"
+            "cannot finish from inside the game folder. Delete " + root +
+            " by hand instead; the Settings entry is already removed.\n");
+        logError("uninstall: GetTempPath failed");
+        return 1;
+    }
+    std::string tmpExe = std::string(tmpDir) + "MagicRestoration-Uninstall.exe";
+    if (!CopyFileA(exePath().c_str(), tmpExe.c_str(), FALSE)) {
+        say("The uninstall helper could not be started. Delete " + root +
+            " by hand instead; the Settings entry is already removed.\n");
+        logError("uninstall: could not copy the helper to %s", tmpExe.c_str());
+        return 1;
+    }
+    std::string cmd = "\"" + tmpExe + "\" --uninstall-game-now \"" + root + "\"";
+    std::vector<char> cmdBuf(cmd.begin(), cmd.end());
+    cmdBuf.push_back(0);
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    std::memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    std::memset(&pi, 0, sizeof(pi));
+    if (!CreateProcessA(tmpExe.c_str(), cmdBuf.data(), 0, 0, FALSE, 0, 0, 0,
+                        &si, &pi)) {
+        say("The uninstall helper could not be started. Delete " + root +
+            " by hand instead; the Settings entry is already removed.\n");
+        logError("uninstall: CreateProcess failed for %s", tmpExe.c_str());
+        return 1;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    say("Removing the game...\n");
+    logInfo("uninstall: helper started for %s", root.c_str());
+    return 0;
+}
+
+// Second half of the uninstall, run by the temporary copy once the
+// original has exited and released its files.
+inline int runUninstallGameNow(const std::string& rootArg) {
+    std::string root = stripTrailingSep(rootArg);
+    Sleep(1500);
+    bool gone = deleteTree(root) || !dirExists(root);
+    MoveFileExA(exePath().c_str(), 0, MOVEFILE_DELAY_UNTIL_REBOOT);
+    logInfo("uninstall: tree removal at %s -> %s", root.c_str(),
+            gone ? "gone" : "incomplete");
+    if (gone) {
+        say("\nThe game has been uninstalled.\n");
+        MessageBoxA(0, "The game has been uninstalled.",
+                    "Magic: The Gathering (1997)",
+                    MB_OK | MB_ICONINFORMATION);
+        return 0;
+    }
+    say("\nSome files at " + root + " could not be removed (the game may\n"
+        "still be running). Close it and delete the folder by hand.\n");
+    MessageBoxA(0,
+                "Some files could not be removed. Close the game if it "
+                "is running, then delete the folder by hand.",
+                "Magic: The Gathering (1997)", MB_OK | MB_ICONWARNING);
+    return 1;
+}
+
 // ------------------------------------------------------------------ main --
 // Returns 0 when the game is installed (or already was) and verified; the
 // caller then falls through to the menu with the game found.
@@ -182,8 +364,10 @@ inline int runInstall(const Options& o) {
         "----------------------------------------\n"
         "This copies the game from your own Duels of the Planeswalkers disc\n"
         "to a short folder on this PC and checks every file as it goes.\n"
-        "Nothing is written to the registry, and no administrator rights\n"
-        "are needed. The disc is not needed again after this.\n");
+        "No administrator rights are needed, and the only registry write\n"
+        "is the standard uninstall entry under your own account, so the\n"
+        "game appears in Settings > Apps and can be removed there. The\n"
+        "disc is not needed again after this.\n");
 
     // Already installed and verified somewhere the launcher knows about?
     // That only ends the install when the verified copy is the one this
@@ -203,6 +387,10 @@ inline int runInstall(const Options& o) {
                 if (iequals(stripTrailingSep(found), "C:\\Magic\\Program")) {
                     say("\nThe game is already installed and verified at " + found +
                         " - nothing to do.\n");
+                    if (registerUninstallEntry(dirName(stripTrailingSep(found)),
+                                               stripTrailingSep(found)))
+                        say("Its entry in Settings > Apps is in place, so it can\n"
+                            "be removed there.\n");
                     if (!iequals(g_ini.get("game", "path"), found))
                         iniWriteValue("game", "path", found);
                     return 0;
@@ -234,6 +422,7 @@ inline int runInstall(const Options& o) {
             for (size_t i = 0; i < files.size(); ++i) if (files[i].hashOk) ++okCount;
             if (okCount == (int)files.size()) {
                 say("\nThe game is already installed and verified at " + programDir + ".\n");
+                registerUninstallEntry(root, programDir);
                 iniWriteValue("game", "path", programDir);
                 return 0;
             }
@@ -469,9 +658,13 @@ inline int runInstall(const Options& o) {
     }
 
     iniWriteValue("game", "path", programDir);
+    bool entryOk = registerUninstallEntry(root, programDir);
     say("\nDone. The game is installed at " + programDir + " - 1,365 files,\n"
         "every one checked. Pick Campaign from the menu and play. (Desktop\n"
         "shortcuts are menu option 6.)\n");
+    if (entryOk)
+        say("It is also listed in Settings > Apps, if you ever want to\n"
+            "remove it.\n");
     logInfo("install: complete at %s", programDir.c_str());
     return 0;
 }
