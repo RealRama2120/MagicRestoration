@@ -49,9 +49,14 @@ echo "compiler: $CXX"
 "$CXX" --version | head -1
 
 echo "==> MagicRestoration.exe"
+# The launcher is a windowed program (-mwindows, no console): the GUI
+# lives in src/gui.hpp and its banner strip is a compiled-in resource.
+"$ROOT/bin/i686-w64-mingw32-windres" -I src src/launcher.rc \
+  "$OUT/launcher_res.o"
 # shellcheck disable=SC2086
-"$CXX" $CXXFLAGS $LDFLAGS -o "$OUT/MagicRestoration.exe" src/launcher.cpp \
-  -luser32 -lgdi32 -ladvapi32 -lshell32 -lole32 -luuid
+"$CXX" $CXXFLAGS $LDFLAGS -mwindows -o "$OUT/MagicRestoration.exe" \
+  src/launcher.cpp "$OUT/launcher_res.o" \
+  -luser32 -lgdi32 -ladvapi32 -lshell32 -lole32 -luuid -lcomctl32
 
 if [ -f src/fixdll.cpp ]; then
   echo "==> mtgfix.dll"

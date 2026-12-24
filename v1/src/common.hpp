@@ -36,7 +36,7 @@
 namespace mtg {
 
 // ---------------------------------------------------------------- version --
-inline const char* versionString() { return "1.0.0-m0-v2-test 2026-12-11"; }
+inline const char* versionString() { return "1.0"; }
 
 // ---------------------------------------------------------- string helpers --
 inline std::string trim(const std::string& s) {

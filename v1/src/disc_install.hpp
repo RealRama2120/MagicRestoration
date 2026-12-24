@@ -209,6 +209,13 @@ inline void regSetDword(HKEY k, const char* name, DWORD v) {
 // Copy this program next to the game and (re)write the Settings entry.
 // Idempotent: re-running an install refreshes both. False on failure; the
 // install itself still counts, the entry is a courtesy.
+// Optional progress callback for the extraction loop, set by the GUI
+// while an install runs in its window (null in every other context).
+inline void (*g_installProgress)(int done, int total) = nullptr;
+// Set when a full from-disc extraction completes, so the GUI can offer
+// desktop shortcuts exactly once, right after a fresh install.
+inline bool g_freshInstallDone = false;
+
 inline bool registerUninstallEntry(const std::string& root,
                                    const std::string& programDir) {
     std::string un = joinPath(root, "Uninstall.exe");
@@ -261,8 +268,11 @@ inline void removeUninstallEntry() {
 // (seen on real hardware, 2026-12-23: the copy was intact on disk and
 // CreateProcess still failed). Spawning no new executable avoids that.
 inline int runUninstallGame() {
-    std::string root;
-    std::string modDir;
+    // Gather the plan (where the game is, where the mod lives, whether
+    // the mod can be offered for removal), then hand it to the GUI
+    // uninstaller window, which asks, deletes with progress, removes
+    // any desktop shortcuts, and cleans up after itself.
+    UninstallPlan plan;
     HKEY k = 0;
     if (RegOpenKeyExA(HKEY_CURRENT_USER, kUninstallKeyPath, 0, KEY_READ,
                       &k) == ERROR_SUCCESS) {
@@ -271,117 +281,47 @@ inline int runUninstallGame() {
         if (RegQueryValueExA(k, "InstallLocation", 0, &type,
                              (BYTE*)buf.data(), &cb) == ERROR_SUCCESS &&
             type == REG_SZ)
-            root = buf.data();
+            plan.root = buf.data();
         cb = (DWORD)buf.size() - 1;
         if (RegQueryValueExA(k, "ModFolder", 0, &type, (BYTE*)buf.data(),
                              &cb) == ERROR_SUCCESS &&
             type == REG_SZ)
-            modDir = buf.data();
+            plan.modDir = buf.data();
         RegCloseKey(k);
     }
-    if (root.empty()) root = exeDir();
-    root = stripTrailingSep(root);
-    std::string programDir = joinPath(root, "Program");
-    logInfo("uninstall: root=%s", root.c_str());
-    say("\nUninstall the game\n"
-        "------------------\n");
+    if (plan.root.empty()) plan.root = exeDir();
+    plan.root = stripTrailingSep(plan.root);
+    std::string programDir = joinPath(plan.root, "Program");
+    logInfo("uninstall: root=%s", plan.root.c_str());
     if (!dirExists(programDir)) {
-        say("The game folder at " + root + " is already gone, so there is\n"
-            "nothing to delete. The Settings entry has been removed.\n");
         removeUninstallEntry();
+        guiInfo("The game folder at " + plan.root + " is already gone, " +
+                "so there is nothing to delete. The Settings entry has " +
+                "been removed.");
         return 0;
     }
     if (!fileExists(joinPath(programDir, "magic.exe")) &&
         !fileExists(joinPath(programDir, "shandalar.exe"))) {
-        say(root + " does not look like a game install (no game programs\n"
-            "in its Program folder), so nothing was deleted and the\n"
-            "Settings entry was left as it is.\n");
+        guiInfo(plan.root + " does not look like a game install (no " +
+                "game programs in its Program folder), so nothing was " +
+                "deleted and the Settings entry was left as it is.");
         logError("uninstall: %s does not look like an install; refused",
-                 root.c_str());
+                 plan.root.c_str());
         return 1;
     }
-    say("This removes the game installed at " + root + ", including any\n"
-        "saved games stored inside that folder.\n");
-    if (!askYesNo("Remove the game at " + root + "?", false)) {
-        say("Nothing was removed.\n");
-        return 0;
+    if (!plan.modDir.empty()) {
+        plan.modDir = stripTrailingSep(plan.modDir);
+        bool insideGame = iequals(plan.modDir, plan.root) ||
+                          (plan.modDir.size() > plan.root.size() &&
+                           iequals(plan.modDir.substr(0, plan.root.size()),
+                                   plan.root) &&
+                           plan.modDir[plan.root.size()] == '\\');
+        plan.offerMod = !insideGame &&
+            fileExists(joinPath(plan.modDir, "MagicRestoration.exe"));
     }
-    // Offer to take the mod folder too, when registration recorded one,
-    // it is genuinely the mod (the launcher is in it), and it is not
-    // inside the game tree that is about to be deleted anyway.
-    bool removeMod = false;
-    if (!modDir.empty()) {
-        modDir = stripTrailingSep(modDir);
-        bool insideGame = iequals(modDir, root) ||
-                          (modDir.size() > root.size() &&
-                           iequals(modDir.substr(0, root.size()), root) &&
-                           modDir[root.size()] == '\\');
-        if (!insideGame &&
-            fileExists(joinPath(modDir, "MagicRestoration.exe"))) {
-            say("\nThe mod itself is at " + modDir + ".\n");
-            removeMod = askYesNo(
-                "Also remove the mod folder? You can download the mod "
-                "again at any time.",
-                false);
-        }
-    }
-    removeUninstallEntry();
-    // The folder paths travel in environment variables, so the command
-    // line needs no quoting of them at all.
-    SetEnvironmentVariableA("MTG_UNINSTALL_ROOT", root.c_str());
-    if (removeMod)
-        SetEnvironmentVariableA("MTG_UNINSTALL_MOD", modDir.c_str());
-    char sysDir[MAX_PATH];
-    UINT sn = GetSystemDirectoryA(sysDir, MAX_PATH);
-    std::string cmdExe = (sn > 0 && sn < MAX_PATH)
-                             ? std::string(sysDir) + "\\cmd.exe"
-                             : "cmd.exe";
-    std::string doneMsg = removeMod
-                              ? "The game and the mod folder have been "
-                                "removed."
-                              : "The game has been uninstalled.";
-    std::string script =
-        "\"" + cmdExe + "\" /c title Uninstalling Magic: The Gathering "
-        "(1997) & ping -n 4 127.0.0.1 >nul & rmdir /s /q "
-        "\"%MTG_UNINSTALL_ROOT%\" & if defined MTG_UNINSTALL_MOD "
-        "rmdir /s /q \"%MTG_UNINSTALL_MOD%\" & if exist "
-        "\"%MTG_UNINSTALL_ROOT%\" "
-        "(echo Some files could not be removed. Close the game if it is "
-        "running, then delete the folder by hand.) else (echo " +
-        doneMsg +
-        ") & if defined MTG_UNINSTALL_MOD if exist \"%MTG_UNINSTALL_MOD%\" "
-        "echo Some mod files could not be removed; delete the mod folder "
-        "by hand. & pause";
-    std::vector<char> cmdBuf(script.begin(), script.end());
-    cmdBuf.push_back(0);
-    STARTUPINFOA si;
-    PROCESS_INFORMATION pi;
-    std::memset(&si, 0, sizeof(si));
-    si.cb = sizeof(si);
-    std::memset(&pi, 0, sizeof(pi));
-    BOOL started = CreateProcessA(cmdExe.c_str(), cmdBuf.data(), 0, 0, FALSE,
-                                  CREATE_NEW_CONSOLE, 0, 0, &si, &pi);
-    DWORD err = started ? 0 : GetLastError();
-    SetEnvironmentVariableA("MTG_UNINSTALL_ROOT", 0);
-    SetEnvironmentVariableA("MTG_UNINSTALL_MOD", 0);
-    if (!started) {
-        say("The removal window could not be started. Delete " + root +
-            " by hand instead; the Settings entry is already removed.\n");
-        logError("uninstall: CreateProcess(cmd) failed, error %lu",
-                 (unsigned long)err);
-        return 1;
-    }
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    say("Removing the game in the window that just opened...\n");
-    logInfo("uninstall: removal window started for %s (mod folder %s)",
-            root.c_str(), removeMod ? modDir.c_str() : "kept");
-    return 0;
+    return runUninstallGui(plan);
 }
 
-// ------------------------------------------------------------------ main --
-// Returns 0 when the game is installed (or already was) and verified; the
-// caller then falls through to the menu with the game found.
 inline int runInstall(const Options& o) {
     logInfo("install: starting");
     say("\nInstall the game from the original disc\n"
@@ -633,6 +573,8 @@ inline int runInstall(const Options& o) {
         if ((i + 1) % 50 == 0 || i + 1 == kDiscFileCount)
             say("  Copied and checked " + std::to_string(i + 1) + " of " +
                 std::to_string(kDiscFileCount) + " game files\n");
+        if (g_installProgress)
+            g_installProgress((int)i + 1, (int)kDiscFileCount);
     }
     std::fclose(cab);
     if (failed) {
@@ -683,9 +625,9 @@ inline int runInstall(const Options& o) {
 
     iniWriteValue("game", "path", programDir);
     bool entryOk = registerUninstallEntry(root, programDir);
+    g_freshInstallDone = true;
     say("\nDone. The game is installed at " + programDir + " - 1,365 files,\n"
-        "every one checked. Pick Campaign from the menu and play. (Desktop\n"
-        "shortcuts are menu option 6.)\n");
+        "every one checked. Pick Campaign and play.\n");
     if (entryOk)
         say("It is also listed in Settings > Apps, if you ever want to\n"
             "remove it.\n");

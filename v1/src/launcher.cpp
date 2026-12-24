@@ -148,14 +148,41 @@ std::string g_home;            // folder MagicRestoration.exe lives in
 std::string g_iniPath;
 Ini         g_ini;
 
-void say(const std::string& s) { std::fputs(s.c_str(), stdout); std::fflush(stdout); }
+// ------------------------------------------------------------ user I/O --
+// The launcher is a windowed program: prompts are dialog boxes, typed
+// answers come from a small input window, and say() feeds the install
+// window's status line through g_saySink while a GUI operation runs.
+// The dialog functions live in gui.hpp, included further down.
+bool guiAskYesNo(const std::string& question, bool dflt);
+std::string guiReadLine(const std::string& prompt);
+void guiInfo(const std::string& text);
+
+bool g_dialogIo = true;   // this build has no console; dialogs always
+bool g_autoYes = false;   // --yes: take the default, never prompt
+void (*g_saySink)(const std::string&) = nullptr;
+std::string g_sayTranscript;   // recent say() text, labels the input box
+
+void say(const std::string& s) {
+    if (g_saySink) g_saySink(s);
+    g_sayTranscript += s;
+    if (g_sayTranscript.size() > 4096)
+        g_sayTranscript.erase(0, g_sayTranscript.size() - 4096);
+    if (!g_dialogIo) { std::fputs(s.c_str(), stdout); std::fflush(stdout); }
+}
 
 std::string readLine() {
+    if (g_dialogIo) {
+        std::string prompt = g_sayTranscript;
+        g_sayTranscript.clear();
+        return guiReadLine(prompt);
+    }
     char buf[1024];
     if (!std::fgets(buf, sizeof(buf), stdin)) return std::string();
     return trim(buf);
 }
 bool askYesNo(const std::string& question, bool dflt) {
+    if (g_autoYes) return dflt;
+    if (g_dialogIo) return guiAskYesNo(question, dflt);
     say(question + (dflt ? " [Y/n] " : " [y/N] "));
     std::string a = toLower(readLine());
     if (a.empty()) return dflt;
@@ -893,11 +920,31 @@ int setupShortcuts(const Options& o, const std::string& mode) {
     return made ? 0 : 1;
 }
 
+// The GUI uninstaller (gui.hpp, below) needs the plan the install code
+// gathers: where the game is, where the mod lives, whether removing the
+// mod can be offered.
+struct UninstallPlan {
+    std::string root;
+    std::string modDir;
+    bool offerMod = false;
+};
+int runUninstallGui(const UninstallPlan& plan);
+// runTarget is defined just after the disc-install include; the GUI
+// (included in between) needs its declaration here.
+int runTarget(const Target& t, const Options& o, const std::string& mode);
+
 // ------------------------------------------------------- disc installing --
 // The install-from-disc flow lives in its own header (disc_install.hpp):
 // catalog, drive scan, one-pass verified extraction. Included here, after
 // checkFiles and iniWriteValue exist, because it builds on both.
 #include "disc_install.hpp"
+
+// ------------------------------------------------------------- the GUI --
+// The windowed front end: main window, install progress, input and
+// message dialogs, and the GUI uninstaller. Included here, once
+// everything it drives (targets, install, shortcuts, diagnostics)
+// exists.
+#include "gui.hpp"
 
 // ---------------------------------------------------------------------- run --
 const char* crashMeaning(DWORD code) {
@@ -1053,79 +1100,6 @@ int runTarget(const Target& t, const Options& o, const std::string& mode) {
 }
 
 // --------------------------------------------------------------------- menu --
-void printHelp() {
-    say("MagicRestoration.exe " + std::string(versionString()) + "\n\n"
-        "  MagicRestoration.exe                  menu\n"
-        "  MagicRestoration.exe duel             Magic: The Gathering shell and duels\n"
-        "  MagicRestoration.exe campaign         Shandalar\n"
-        "  MagicRestoration.exe deck             deck builder\n\n"
-        "  --game \"C:\\Magic\\Program\"   where the game is (remembered afterwards)\n"
-        "  --mode fullscreen|windowed|native\n"
-        "        fullscreen  the game switches to 1024x768 as it always did, with\n"
-        "                    aspect-ratio scaling requested and your desktop restored\n"
-        "                    afterwards, whatever happens\n"
-        "        windowed    no mode switch; the game is told 1024x768 and centred\n"
-        "        native      leave the display completely alone\n"
-        "  --wait / --no-wait   wait for the game (default) so the screen can be restored\n"
-        "  --yes                never ask a question (what the shortcuts use)\n"
-        "  --diagnose           write logs\\diagnostics.txt and print it\n"
-        "  --setup-shortcut     put Shandalar, Magic Duel and Deck Builder on the Desktop\n"
-        "  --install            install the game from the original disc\n"
-        "  --uninstall-game     remove a game install made from the disc\n"
-        "                       (this is what Settings > Apps runs)\n"
-        "  --help               this\n\n"
-        "Config: mtg-restoration.ini next to this program. Logs: the logs folder.\n"
-        "Your game files are never modified and no administrator rights are needed.\n"
-        "The only registry write anywhere is the disc installer's standard uninstall\n"
-        "entry under your own account, so the game can be removed from Settings.\n");
-}
-
-std::string chooseMode(std::string mode) {
-    say("\nDisplay mode (currently " + mode + ")\n"
-        "  1  Fullscreen - the game switches to 1024x768, your desktop comes back after\n"
-        "  2  Windowed   - no mode switch, 1024x768 window in the middle of the screen\n"
-        "  3  Native     - leave the display completely alone\n"
-        "  Enter to keep " + mode + "\n> ");
-    std::string a = readLine();
-    if (a == "1") mode = "fullscreen";
-    else if (a == "2") mode = "windowed";
-    else if (a == "3") mode = "native";
-    else if (isDisplayMode(a)) mode = normaliseDisplayMode(a);
-    else return mode;
-    iniWriteValue("display", "mode", mode);
-    say("Display mode is now " + mode + ".\n");
-    return mode;
-}
-
-int menu(Options& o, std::string mode) {
-    for (;;) {
-        std::string gameDir = findGameDir(o, false);
-        say("\n  Magic: The Gathering - Restoration   " + std::string(versionString()) + "\n"
-            "  ---------------------------------------------------------------\n"
-            "  Game:    " + (gameDir.empty() ? std::string("(not found yet - pick a game and I will ask)") : gameDir) + "\n"
-            "  Display: " + mode + "\n\n"
-            "    1  Duel\n"
-            "    2  Campaign (Shandalar)\n"
-            "    3  Deck Builder\n"
-            "    4  Display mode\n"
-            "    5  Diagnostics\n"
-            "    6  Put shortcuts on my Desktop\n"
-            "    7  Install the game from the original disc\n"
-            "    Q  Quit\n\n> ");
-        std::string a = toLower(readLine());
-        if (a.empty()) continue;
-        if (a == "q" || a == "quit" || a == "0" || a == "exit") return 0;
-        if (a == "1" || a == "duel") return runTarget(kTargets[0], o, mode);
-        if (a == "2" || a == "campaign" || a == "shandalar") return runTarget(kTargets[1], o, mode);
-        if (a == "3" || a == "deck") return runTarget(kTargets[2], o, mode);
-        if (a == "4" || a == "mode") { mode = chooseMode(mode); continue; }
-        if (a == "5" || a == "diagnose") { diagnose(o); continue; }
-        if (a == "6" || a == "shortcuts") { setupShortcuts(o, mode); continue; }
-        if (a == "7" || a == "install") { runInstall(o); continue; }
-        say("Please pick one of the numbered choices, or Q.\n");
-    }
-}
-
 bool parseArgs(int argc, char** argv, Options& o, std::string& problem) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -1196,13 +1170,18 @@ int main(int argc, char** argv) {
             windowsVersionText().c_str(), commandLine.c_str());
 
     if (!parseArgs(argc, argv, o, problem)) {
-        say("\n" + problem + ".\n\n");
+        guiInfo(problem + ".");
         logError("bad command line: %s", problem.c_str());
-        printHelp();
         return 1;
     }
     g_logVerbose = o.verbose ? 1 : 0;
-    if (o.help) { printHelp(); return 0; }
+    g_autoYes = o.yes;
+    if (o.help) {
+        guiInfo("MagicRestoration.exe - double-click it to open the "
+                "launcher window. The readme in this folder covers the "
+                "options and troubleshooting.");
+        return 0;
+    }
 
     std::string mode = normaliseDisplayMode(
         o.modeArg.empty() ? g_ini.get("display", "mode", "fullscreen") : o.modeArg);
@@ -1213,10 +1192,10 @@ int main(int argc, char** argv) {
     if (o.diagnose) rc = diagnose(o);
     else if (o.setupShortcut) rc = setupShortcuts(o, mode);
     else if (o.uninstallGame) rc = runUninstallGame();
-    else if (o.install) { rc = runInstall(o); if (rc == 0) rc = menu(o, mode); }
+    else if (o.install) { rc = runInstall(o); if (rc == 0) rc = runGui(o, mode); }
     else if (!o.target.empty()) rc = runTarget(*findTarget(o.target), o, mode);
     else if (isUninstallerInvocation()) rc = runUninstallGame();
-    else rc = menu(o, mode);
+    else rc = runGui(o, mode);
     logInfo("=== launcher exiting with %d", rc);
     return rc;
 }
